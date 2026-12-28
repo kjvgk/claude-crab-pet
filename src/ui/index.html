@@ -1,0 +1,22 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; font-src 'self'">
+<title>Claude Crab</title>
+<link rel="stylesheet" href="style.css">
+<body>
+  <main id="stack">
+    <section id="panel" class="card" hidden></section>
+    <section id="bubble" class="card" aria-live="polite" hidden></section>
+  </main>
+  <div id="dock">
+    <canvas id="stream" aria-hidden="true"></canvas>
+    <button id="hat" type="button"></button>
+    <div id="float"><button id="crab" type="button" aria-label="Claude Crab: show usage" aria-expanded="false"></button></div>
+  </div>
+  <script src="crab.js"></script>
+  <script src="stream.js"></script>
+  <script src="pet.js"></script>
+  <script src="ui.js"></script>
+</body>
+</html>

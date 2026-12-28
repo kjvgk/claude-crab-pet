@@ -1,0 +1,485 @@
+const $ = (id) => document.getElementById(id);
+const crab = $('crab');
+const panel = $('panel');
+const bubble = $('bubble');
+const hatButton = $('hat');
+const float = $('float');
+const stream = $('stream');
+crab.append(crabSvg());
+hatButton.append(hatIcon());
+const calm = matchMedia('(prefers-reduced-motion: reduce)');
+
+const NOTICE_MS = 20_000; // how long "finished" stays up
+const ARM_MS = 500; // a new request ignores clicks this long, so it can't catch one meant for the last
+
+let view = null;
+let open = false;
+let shownPermission = null;
+let menuOpen = false; // the model list
+let olderModels = false;
+let near = false; // the pointer is by the crab
+let dragging = false; // a file is over the window
+
+function el(tag, className, text) {
+  const node = document.createElement(tag);
+  if (className) node.className = className;
+  if (text != null) node.textContent = text;
+  return node;
+}
+function button(label, className, onClick) {
+  const node = el('button', className, label);
+  node.addEventListener('click', onClick);
+  return node;
+}
+const buttons = (...nodes) => {
+  const row = el('div', 'buttons');
+  row.append(...nodes);
+  return row;
+};
+
+const PHRASES = {
+  working: 'is working',
+  question: 'has a question for you',
+  attention: 'needs you in Claude',
+  done: 'is finished',
+  error: 'has stopped',
+  idle: 'is idle',
+};
+
+function askBubble(p) {
+  const accept = button('Accept', 'button accept', () => window.bridge.send('decide', p.id, true));
+  const decline = button('Decline', 'button', () => window.bridge.send('decide', p.id, false));
+  accept.disabled = decline.disabled = true;
+  setTimeout(() => { accept.disabled = decline.disabled = false; }, ARM_MS);
+  const nodes = [
+    el('p', 'headline', `${p.project} needs your permission`),
+    el('p', 'soft', p.title),
+    el('pre', '', p.detail),
+  ];
+  if (p.cut) nodes.push(el('p', 'soft', 'This is only the start. Open Claude to read all of it.'));
+  nodes.push(buttons(accept, decline));
+  const more = p.waiting - 1;
+  nodes.push(el('p', 'soft', more ? `${more} more waiting after this` : ''));
+  nodes.at(-1).hidden = !more;
+  return nodes;
+}
+
+function connectBubble() {
+  return [
+    el('p', 'headline', 'Let me watch Claude Code?'),
+    el('p', 'soft', view.connectError || `I'll add my hooks and status line to ${view.settingsLabel}, keep a backup, and take them out when you quit.`),
+    buttons(
+      button('Connect', 'button accept', () => window.bridge.send('connect', true)),
+      button('Not now', 'button', () => window.bridge.send('connect', false)),
+    ),
+  ];
+}
+
+function skillBubble(skill) {
+  const answer = (action) => () => window.bridge.send('skill', action);
+  if (skill.stage === 'confirm') {
+    return [
+      el('p', 'headline', skill.replace ? `Replace the skill “${skill.name}”?` : `Set up “${skill.name}”?`),
+      el('p', 'soft clamp', skill.description),
+      ...skill.risks.map((risk) => el('p', '', risk)),
+      buttons(button(skill.replace ? 'Replace' : 'Set up', 'button accept', answer('install')), button('Cancel', 'button', answer('cancel'))),
+    ];
+  }
+  if (skill.stage === 'done') {
+    return [
+      el('p', 'headline', `“${skill.name}” is set up`),
+      el('p', 'soft', `Type /${skill.name} in Claude Code to use it.`),
+      buttons(button('Undo', 'button', answer('undo')), button('OK', 'button', answer('cancel'))),
+    ];
+  }
+  return [el('p', 'headline', skill.message), buttons(button('OK', 'button', answer('cancel')))];
+}
+
+function sessionRow(s) {
+  const row = el('div', 'row');
+  row.append(el('p', 'headline', `${s.project} ${PHRASES[s.status]}`));
+  if (s.text) row.append(el('p', 'soft clamp', s.text));
+  if (s.tasks && s.status === 'working') row.append(el('p', 'soft', `${s.tasks.done} of ${s.tasks.all} tasks done`));
+  return row;
+}
+
+function renderBubble() {
+  const p = view.permission;
+  if (p) {
+    // Leave an unchanged request alone, so its buttons and scroll position survive updates.
+    if (shownPermission === p.id) {
+      const note = bubble.lastElementChild;
+      note.hidden = p.waiting < 2;
+      note.textContent = `${p.waiting - 1} more waiting after this`;
+    } else {
+      bubble.replaceChildren(...askBubble(p));
+    }
+    shownPermission = p.id;
+    bubble.className = 'card ask';
+    bubble.hidden = false;
+    return;
+  }
+  shownPermission = null;
+  const drop = dragging ? [el('p', 'headline', 'Drop it on me'), el('p', 'soft', 'A SKILL.md file, or a skill folder.')] : null;
+  if (drop || view.skill) {
+    bubble.className = view.skill && !drop ? 'card ask' : 'card';
+    bubble.replaceChildren(...(drop || skillBubble(view.skill)));
+    bubble.hidden = false;
+    return;
+  }
+  if (view.connect === null || (view.connectError && !open)) {
+    bubble.className = 'card ask';
+    bubble.replaceChildren(...connectBubble());
+    bubble.hidden = false;
+    return;
+  }
+  const active = view.sessions.filter((s) => s.status !== 'idle'
+    && (!['done', 'error'].includes(s.status) || Date.now() - s.at < NOTICE_MS));
+  bubble.hidden = open || !active.length;
+  if (bubble.hidden) return; // keep the old words while it shrinks away
+  bubble.className = 'card';
+  bubble.replaceChildren(...active.slice(0, 3).map(sessionRow));
+}
+
+const usd = (n) => n.toLocaleString('en-US', { style: 'currency', currency: 'USD' });
+const when = (date) => {
+  const sameDay = date.toDateString() === new Date().toDateString();
+  return date.toLocaleString(undefined, { ...(!sameDay && { weekday: 'short' }), hour: 'numeric', minute: '2-digit' });
+};
+
+function pair(left, right, className = '') {
+  const row = el('div', `pair ${className}`);
+  row.append(el('span', '', left), el('span', '', right));
+  return row;
+}
+
+function limitRow({ label, used, resetsAt }) {
+  const row = el('div', 'limit');
+  const over = resetsAt && resetsAt < Date.now();
+  const left = over ? 100 : Math.max(0, Math.round(100 - used));
+  const meter = el('div', 'meter');
+  const fill = el('i');
+  fill.style.width = `${left}%`;
+  meter.append(fill);
+  row.append(pair(label, `${left}% left`), meter, el('p', 'soft', over ? 'Has reset since the last check' : resetsAt ? `Resets ${when(new Date(resetsAt))}` : 'Not started'));
+  return row;
+}
+
+function footer() {
+  const { connect, openAtLogin, api } = view;
+  const { send } = window.bridge;
+  const node = el('footer');
+  node.append(button(connect ? 'Disconnect' : 'Connect to Claude Code', '', () => send('connect', !connect)));
+  if (openAtLogin !== null) {
+    node.append(button(openAtLogin ? "Don't start at sign-in" : 'Start at sign-in', '', () => send('login', !openAtLogin)));
+  }
+  node.append(button(api.configured ? 'Remove API key' : 'Paste Admin API key', '', () => send('api-key', !api.configured)));
+  node.append(button('Quit', '', () => send('quit')));
+  return node;
+}
+
+const NO_LIMITS = {
+  checking: 'Checking…',
+  signin: 'Sign in once so I can ask Claude Code for your limits. The desktop app does not share its sign-in.',
+  api: 'You pay per use with an API key, so there is no plan limit.',
+  missing: 'I could not find Claude Code on this computer.',
+  unavailable: 'Claude Code did not report any plan limits. I will keep checking.',
+};
+
+const LEVELS = [[null, 'Default'], ['low', 'Low'], ['medium', 'Med'], ['high', 'High'], ['xhigh', 'XHigh'], ['max', 'Max']];
+
+function option(node, role, checked) {
+  node.setAttribute('role', role);
+  node.setAttribute('aria-checked', checked);
+  return node;
+}
+
+// The selector is built once and updated in place, so its switch and highlight can slide and the
+// model list keeps its scroll position while Claude's progress re-draws the rest of the panel.
+function buildPicker() {
+  const picker = el('div');
+  const note = el('p', 'soft', 'Connect to Claude Code to change these.');
+  const controls = el('div');
+
+  const row = el('div', 'field');
+  const pick = button('', 'pick', () => { menuOpen = !menuOpen; render(true); });
+  row.append(el('span', '', 'Model'), pick);
+
+  const menu = el('div', 'menu');
+  menu.setAttribute('role', 'menu');
+
+  const levels = el('div', 'levels');
+  levels.setAttribute('role', 'radiogroup');
+  levels.setAttribute('aria-label', 'Effort');
+  const buttonsByLevel = LEVELS.map(([id, label]) => {
+    const node = option(button(label, '', () => window.bridge.send('choose', { effort: id })), 'radio', false);
+    levels.append(node);
+    return [id, node];
+  });
+
+  const ultra = option(button('', 'ultra', () => window.bridge.send('choose', { ultracode: !view.choice.ultracode })), 'switch', false);
+  const sheen = el('canvas');
+  sheen.setAttribute('aria-hidden', 'true');
+  ultra.append(sheen, el('span', '', 'Ultracode'), el('i'));
+
+  const running = el('p');
+  controls.append(row, menu, levels, ultra, running, el('p', 'soft', 'Effort applies right away. Model and Ultracode apply to new sessions. The desktop app keeps its own model, so pick that one there.'));
+  picker.append(el('h3', '', 'Model and effort'), note, controls);
+
+  let listed = '';
+  function fillMenu() {
+    const { models, choice } = view;
+    const signature = `${olderModels} ${choice.model}`;
+    if (signature === listed) return;
+    listed = signature;
+    const item = (id, name, hint) => {
+      const node = option(button(name, '', () => {
+        menuOpen = false;
+        window.bridge.send('choose', { model: id });
+        render(true);
+      }), 'menuitemradio', choice.model === id);
+      if (hint) node.append(el('small', '', hint));
+      return node;
+    };
+    const shown = models.filter((m) => olderModels || !m.older || m.id === choice.model);
+    const { scrollTop } = menu;
+    menu.replaceChildren(
+      item(null, 'Default', 'your own setting'),
+      ...shown.map((m) => item(m.id, m.name, m.note)),
+      button(olderModels ? 'Hide older models' : 'Show older models', 'more', () => { olderModels = !olderModels; render(true); }),
+    );
+    menu.scrollTop = scrollTop;
+  }
+
+  picker.update = () => {
+    note.hidden = Boolean(view.connect);
+    controls.hidden = !view.connect;
+    if (!view.connect) return;
+    const { choice, models, sessions } = view;
+    const model = models.find((m) => m.id === choice.model);
+    const efforts = model ? model.efforts : ['low', 'medium', 'high', 'xhigh', 'max'];
+    pick.textContent = model ? model.name : 'Default';
+    pick.setAttribute('aria-expanded', menuOpen);
+    menu.hidden = !menuOpen;
+    if (menuOpen) fillMenu();
+    for (const [id, node] of buttonsByLevel) {
+      node.setAttribute('aria-checked', choice.effort === id);
+      node.disabled = id !== null && !efforts.includes(id);
+    }
+    ultra.setAttribute('aria-checked', choice.ultracode);
+    ultra.disabled = !efforts.includes('xhigh');
+    const current = sessions.find((s) => s.model);
+    running.hidden = !current;
+    if (current) running.textContent = `Running now: ${current.model}${current.effort ? `, ${current.effort} effort` : ''}`;
+  };
+  return picker;
+}
+
+const head = el('div');
+const picker = buildPicker();
+const rest = el('div');
+panel.append(head, picker, rest);
+
+function renderPanel() {
+  // A question gets all the room, then the panel returns.
+  panel.hidden = !open || Boolean(view.permission) || view.skill?.stage === 'confirm' || dragging;
+  if (panel.hidden) return;
+  const current = view.sessions.find((s) => s.model);
+  head.replaceChildren(
+    el('h2', '', current ? current.model : 'No model in use yet'),
+    el('p', 'soft', current ? `Model in ${current.project}` : 'I only see sessions that run on this computer. Cloud sessions are invisible to me: start a Local one in the Code tab.'),
+  );
+  picker.update();
+
+  const nodes = [el('h3', '', 'Usage left')];
+  const limits = view.limits;
+  if (limits?.rows.length) {
+    nodes.push(...limits.rows.map(limitRow), el('p', 'soft', `Checked ${when(new Date(limits.seenAt))}`));
+  } else {
+    nodes.push(el('p', 'soft', view.connect ? NO_LIMITS[view.account] || NO_LIMITS.unavailable : 'Connect to Claude Code to see this.'));
+  }
+  if (view.connect && view.account === 'signin') {
+    nodes.push(buttons(button('Sign in', 'button', () => window.bridge.send('signin'))));
+  }
+
+  const s = view.spend;
+  nodes.push(el('h3', '', 'Money spent'));
+  nodes.push(pair('Today', usd(s.today)), pair('This month', usd(s.month)), pair('Total', usd(s.total), 'total'));
+  const since = s.since && new Date(`${s.since}T12:00`).toLocaleDateString(undefined, { day: 'numeric', month: 'long', year: 'numeric' });
+  nodes.push(el('p', 'soft', `Claude Code at API prices${since ? ` since ${since}` : ''}. On a subscription you pay your plan price instead.`));
+  if (s.unpriced) nodes.push(el('p', 'soft', `${s.unpriced} replies left out: no price known for their model.`));
+
+  const credits = limits?.credits;
+  if (credits) {
+    const money = (n) => n.toLocaleString('en-US', { style: 'currency', currency: credits.currency });
+    nodes.push(pair('Usage credits this month', money(credits.used) + (credits.limit == null ? '' : ` of ${money(credits.limit)}`)));
+  }
+  if (view.api.configured) nodes.push(pair('API organization this month', view.api.month == null ? '…' : usd(view.api.month)));
+  if (view.api.error) nodes.push(el('p', 'soft', view.api.error));
+
+  if (view.sessions.length) {
+    nodes.push(el('h3', '', 'Projects'));
+    nodes.push(...view.sessions.slice(0, 5).map((x) => pair(x.project, PHRASES[x.status].replace(/^(is|has) /, '').replace(/^./, (c) => c.toUpperCase()), 'session')));
+  }
+
+  const { scrollTop } = panel;
+  rest.replaceChildren(...nodes, footer());
+  panel.scrollTop = scrollTop;
+}
+
+// A progress update must not swap a button out between mouse down and mouse up, which would lose the click.
+let pressed = false;
+addEventListener('pointerdown', () => { pressed = true; }, true);
+const release = () => { if (pressed) setTimeout(() => { pressed = false; render(); }); };
+addEventListener('pointerup', release, true);
+addEventListener('pointermove', (e) => { if (!e.buttons) release(); }, true); // released outside the window
+
+function render(force) {
+  if (!view || (pressed && force !== true)) return;
+  renderPanel();
+  renderBubble();
+  crab.classList.toggle('smile', open || dragging || giggling || view.skill?.stage === 'done');
+  crab.classList.toggle('giggle', giggling);
+  crab.classList.toggle('hungry', dragging);
+  crab.classList.toggle('bare', !view.hat);
+  crab.classList.toggle('asking', Boolean(view.permission));
+  crab.classList.toggle('working', !view.permission && view.sessions.some((s) => s.status === 'working'));
+  crab.setAttribute('aria-expanded', open);
+  hatButton.classList.toggle('shown', near || open);
+  hatButton.classList.toggle('bare-head', !view.hat);
+  hatButton.title = view.hat ? 'Take the hat off' : 'Put the hat on';
+  hatButton.setAttribute('aria-label', hatButton.title);
+  setFlowing(Boolean(view.connect && view.choice.ultracode));
+  fillButton(performance.now()); // drawn at once, so the button never flashes empty
+  sendRegions();
+}
+
+
+
+// Squash, spring up, settle.
+function boing() {
+  if (calm.matches) return;
+  crab.firstElementChild.animate([
+    { transform: 'scale(1.08, .9)' },
+    { transform: 'scale(.93, 1.1) translateY(-7px)', offset: 0.3 },
+    { transform: 'scale(1.05, .95)', offset: 0.62 },
+    { transform: 'scale(.98, 1.02)', offset: 0.82 },
+    { transform: 'scale(1, 1)' },
+  ], { duration: 460, easing: 'ease-out' });
+}
+
+crab.addEventListener('click', () => {
+  open = !open;
+  menuOpen = false;
+  if (open) window.bridge.send('opened');
+  boing();
+  render(true);
+});
+hatButton.addEventListener('click', () => window.bridge.send('hat'));
+
+// A wiggle over the crab makes him giggle until a moment after it stops.
+const pet = petDetector();
+let giggling = false;
+let giggleTimer;
+const setGiggling = (on) => { giggling = on; render(true); };
+crab.addEventListener('mousemove', (e) => {
+  if (!pet(e.screenX, performance.now())) return;
+  clearTimeout(giggleTimer);
+  giggleTimer = setTimeout(setGiggling, 700, false);
+  if (!giggling) setGiggling(true);
+});
+
+// The ultracode stream. It only animates while it is showing. It moves even with system animations off:
+// it is something the user switches on here.
+let flowing = false;
+let frame = null;
+
+// The gradient on the Ultracode button, in step with the stream under the crab.
+function fillButton(now) {
+  const sheen = panel.querySelector('.ultra[aria-checked="true"] canvas');
+  if (sheen) Stream.fill(sheen, now);
+}
+
+function flow(now) {
+  Stream.draw(stream, now);
+  fillButton(now);
+  const { x, y, tilt } = Stream.ride(now);
+  float.style.transform = `translate(${x.toFixed(2)}px, ${y.toFixed(2)}px) rotate(${tilt.toFixed(2)}deg)`;
+  frame = requestAnimationFrame(flow);
+}
+
+function setFlowing(on) {
+  if (on === flowing) return;
+  flowing = on;
+  stream.classList.toggle('flowing', on);
+  if (on) {
+    frame = requestAnimationFrame(flow);
+  } else {
+    cancelAnimationFrame(frame);
+    // Drift back to rest instead of snapping.
+    if (float.style.transform && !calm.matches) float.animate([{ transform: float.style.transform }, { transform: 'none' }], { duration: 600, easing: 'ease-out' });
+    float.style.transform = '';
+  }
+}
+
+// Tell the main process where the crab and cards are: everything else stays click-through.
+const box = (node, pad = 0) => {
+  const r = node.getBoundingClientRect();
+  return { x: r.x - pad, y: r.y - pad, width: r.width + 2 * pad, height: r.height + 2 * pad };
+};
+let sent = '';
+function sendRegions() {
+  const solid = [...document.querySelectorAll('.card:not([hidden])')].map((node) => box(node));
+  const crabBox = box($('dock').querySelector('#float'), 6);
+  solid.push(crabBox);
+  if (hatButton.classList.contains('shown')) solid.push(box(hatButton, 4));
+  // Near: the crab and the spot beside it where the hat button appears.
+  const nearBox = { x: crabBox.x - 44, y: crabBox.y, width: crabBox.width + 44, height: crabBox.height };
+  const next = { hit: solid, near: nearBox, stream: flowing ? box(stream) : null };
+  const text = JSON.stringify(next);
+  if (text !== sent) window.bridge.send('regions', next);
+  sent = text;
+}
+addEventListener('transitionend', sendRegions);
+setInterval(sendRegions, 400); // the stream moves the crab, and animations move the cards
+
+// Wayland: the main process cannot follow the pointer, but the cut-out window gets ordinary mouse events.
+if (navigator.userAgent.includes('Linux')) {
+  addEventListener('mousemove', (e) => {
+    const next = e.clientY > innerHeight - 110 && e.clientX > innerWidth - 160;
+    if (next !== near) { near = next; render(); }
+  });
+  document.documentElement.addEventListener('mouseleave', () => { near = false; render(); });
+}
+window.bridge.onPointer((pointer) => {
+  near = pointer.near;
+  render();
+});
+
+// Dropping a skill. The page itself must never open the file.
+let dragDepth = 0;
+const hasFile = (e) => e.dataTransfer?.types.includes('Files');
+addEventListener('dragenter', (e) => {
+  e.preventDefault();
+  if (!hasFile(e)) return;
+  dragDepth += 1;
+  if (!dragging) { dragging = true; render(true); }
+});
+addEventListener('dragover', (e) => {
+  e.preventDefault();
+  if (hasFile(e)) e.dataTransfer.dropEffect = 'copy';
+});
+const endDrag = () => { dragDepth = 0; dragging = false; render(true); };
+addEventListener('dragleave', () => {
+  dragDepth -= 1;
+  if (dragging && dragDepth <= 0) endDrag();
+});
+addEventListener('drop', (e) => {
+  e.preventDefault();
+  const [file] = e.dataTransfer?.files || [];
+  if (file) { window.bridge.drop(file); boing(); }
+  endDrag();
+});
+
+window.bridge.onView((next) => { view = next; render(); });
+setInterval(render, 5000); // lets "finished" bubbles expire
