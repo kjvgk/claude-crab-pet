@@ -293,3 +293,176 @@ test('petting: a quick wiggle counts, ordinary movement does not', () => {
   assert.equal(run([0, 30, 0, 30, 0, 30, 0], 500), false); // too slow
   assert.equal(run([0, 2, 0, 2, 0, 2, 0], 70), false); // a shaky hand
 });
+
+const { Stage } = require('../src/stage');
+const { Memory, level } = require('../src/memory');
+const { Transcripts, eventsFrom } = require('../src/transcripts');
+const cloud = require('../src/cloud');
+const moods = require('../src/moods');
+const Art = require('../src/ui/art');
+
+const bash = (command) => ({ tool_name: 'Bash', tool_input: { command } });
+const NOON = new Date(2026, 5, 10, 12).getTime(); // a Wednesday without a calendar look
+
+test('moods: tool calls start the right one', () => {
+  const mood = (tool, input = {}) => moods.classify(tool, input);
+  assert.equal(mood('Read'), 'read');
+  assert.equal(mood('Bash', { command: 'npm test' }), 'test');
+  assert.equal(mood('PowerShell', { command: 'dotnet test' }), 'test');
+  assert.equal(mood('Bash', { command: 'git push' }), 'git');
+  assert.equal(mood('Bash', { command: 'git pull' }), 'sync');
+  assert.equal(mood('Bash', { command: 'npm install left-pad' }), 'inst');
+  assert.equal(mood('Bash', { command: 'gh pr create' }), 'ship');
+  assert.equal(mood('mcp__playwright__click'), 'browse');
+  assert.equal(mood('mcp__linear__list'), 'mcp');
+  assert.equal(mood('TodoWrite'), 'plan');
+});
+
+test('art: every look draws, wandering or at home, in every season', () => {
+  let looks = 0;
+  for (const mood of Object.keys(moods.MEANING)) {
+    for (const season of [undefined, 'friday', 'weekend', 'sundayNight', 'christmas', 'newYear']) {
+      for (let take = 0; take < moods.takes(mood, season); take++) {
+        for (const home of [true, false]) {
+          const svg = Art.stageArt({ mood, take, season, home, from: 0.3, year: 2027, trait: 'fixer', n: { subs: 2, files: 3 } });
+          assert.doesNotMatch(svg, /undefined|NaN/, `${mood}${take} ${season}`);
+          looks++;
+        }
+      }
+    }
+  }
+  assert.equal(Object.keys(moods.MEANING).length, 31);
+  assert.equal(Object.keys(moods.MEANING).reduce((n, m) => n + moods.takes(m), 0), 122);
+  assert.ok(looks > 1500);
+});
+
+test('stage: holds a look, wakes at once, and lets results cut in', () => {
+  const stage = new Stage();
+  const at = (mood, t, extra) => ({ crab: { ...moods.START, mood, turnAt: NOON, lastActive: t, ...extra } });
+  assert.equal(stage.update({ crab: { ...moods.START, lastActive: NOON } }, NOON), true);
+  assert.equal(stage.look.mood, 'idle');
+  stage.update(at('read', NOON + 1000), NOON + 1000);
+  assert.equal(stage.look.mood, 'read');
+  assert.equal(stage.update(at('web', NOON + 3000), NOON + 3000), false); // too soon
+  stage.update(at('testf', NOON + 4000, { until: NOON + 9000 }), NOON + 4000);
+  assert.equal(stage.look.mood, 'testf');
+  stage.update(at('web', NOON + 13000), NOON + 13000);
+  assert.equal(stage.look.mood, 'web');
+  assert.equal(stage.view().log.length, 2);
+});
+
+test('state: counts only what happened, and says so at the end', () => {
+  const s = new State();
+  let finished;
+  s.on('turn', (x) => { finished = x; });
+  s.handle(ev('UserPromptSubmit'));
+  for (const file of ['a.js', 'b.js', 'a.js']) {
+    const edit = { tool_name: 'Edit', tool_input: { file_path: file } };
+    s.handle(ev('PreToolUse', edit));
+    s.handle(ev('PostToolUse', edit));
+  }
+  s.handle(ev('PostToolUseFailure', bash('npm test')));
+  assert.equal(s.actor().crab.mood, 'testf');
+  s.handle(ev('PostToolUse', bash('npm test')));
+  assert.equal(s.actor().crab.mood, 'fixed');
+  s.handle(ev('SubagentStart', { agent_id: 'x' }));
+  s.handle(ev('PreToolUse', { ...bash('ls'), agent_id: 'x' })); // a subagent's own tool changes nothing
+  assert.equal(s.actor().crab.mood, 'sub');
+  assert.equal(s.actor().crab.n.subs, 1);
+  s.handle(ev('SubagentStop', { agent_id: 'x' }));
+  assert.equal(s.actor().crab.n.subs, 0);
+  s.handle(ev('Stop', { last_assistant_message: 'ok' }));
+  assert.match(moods.tally(finished.crab), /^Done: 3 edits in 2 files, tests green \(2 runs\)/);
+});
+
+test('state: compaction shows only while it runs', () => {
+  const s = new State();
+  s.handle(ev('UserPromptSubmit'));
+  s.handle(ev('PreCompact', { trigger: 'auto' }));
+  assert.equal(s.actor().crab.mood, 'comp');
+  s.handle(ev('PostCompact'));
+  assert.equal(s.actor().crab.mood, 'think');
+});
+
+test('state: whoever needs the user comes first', () => {
+  const s = new State();
+  s.handle({ ...ev('UserPromptSubmit'), session_id: 'one', cwd: '/x/one' });
+  s.ask({ ...ev('PermissionRequest', bash('rm x')), session_id: 'one', cwd: '/x/one' }, () => {});
+  s.handle({ ...ev('UserPromptSubmit'), session_id: 'two', cwd: '/x/two' });
+  assert.equal(s.view().sessions[0].project, 'one');
+  assert.equal(s.actor().crab.mood, 'ask');
+  s.decide(s.view().permission.id, true);
+  assert.notEqual(s.actor().crab.mood, 'ask');
+});
+
+test('memory: levels, project counters, no names on disk, and off means off', () => {
+  assert.deepEqual([level(0).n, level(99).n, level(100).n, level(400).n], [1, 1, 2, 3]);
+  const file = path.join(tmp(), 'memory.json');
+  const session = { key: moods.projectKey('/secret/project'), crab: { profile: { ...moods.PROFILE, edits: 50, green: 1 } } };
+  const memory = new Memory(file);
+  assert.equal(memory.finish(session), 2); // 10 + 100 + 5 points
+  assert.equal(memory.finish(session), null); // the same work is not counted twice
+  assert.equal(memory.view().points, 125);
+  assert.doesNotMatch(fs.readFileSync(file, 'utf8'), /secret/);
+  assert.match(new Memory(file).welcome(session), /./);
+  const off = path.join(tmp(), 'memory.json');
+  new Memory(off, false).finish(session);
+  assert.equal(fs.existsSync(off), false);
+});
+
+test('transcripts: a session without hooks is still followed, and hooks win', async () => {
+  const dir = tmp();
+  const project = path.join(dir, 'p');
+  fs.mkdirSync(project);
+  const s = new State();
+  const follow = new Transcripts(dir, (e) => s.handle(e));
+  follow.started = 0;
+  const line = (type, message) => `${JSON.stringify({ type, sessionId: 'a', cwd: '/x/shop', message })}\n`;
+  const file = path.join(project, 'a.jsonl');
+  fs.writeFileSync(file, line('user', { content: 'hi' })
+    + line('assistant', { model: 'claude-opus-5-6', stop_reason: 'tool_use', content: [{ type: 'tool_use', id: 't1', name: 'Bash', input: { command: 'npm test' } }] }));
+  await follow.poll();
+  assert.equal(s.actor().crab.mood, 'test');
+  fs.appendFileSync(file, line('user', { content: [{ type: 'tool_result', tool_use_id: 't1', is_error: true }] }));
+  await follow.poll();
+  assert.equal(s.actor().crab.mood, 'testf');
+  fs.appendFileSync(file, line('assistant', { model: 'claude-opus-5-6', stop_reason: 'end_turn', content: [{ type: 'text', text: 'Fixed.' }] }));
+  await follow.poll();
+  assert.equal(s.view().sessions[0].status, 'done');
+  assert.equal(s.view().sessions[0].text, 'Fixed.');
+  s.handle({ ...ev('UserPromptSubmit'), session_id: 'a' });
+  s.handle({ from: 'transcript', session_id: 'a', hook_event_name: 'Stop' });
+  assert.equal(s.view().sessions[0].status, 'working');
+  assert.deepEqual(eventsFrom('not json', new Map()), []);
+});
+
+test('cloud: notes open only with the key, and old or foreign ones are dropped', async () => {
+  const link = cloud.newLink();
+  const { createCipheriv, randomBytes } = require('node:crypto');
+  const seal = (event, key = link.key) => {
+    const iv = randomBytes(12);
+    const c = createCipheriv('aes-256-gcm', Buffer.from(key, 'base64'), iv);
+    return Buffer.concat([iv, c.update(JSON.stringify(event)), c.final(), c.getAuthTag()]).toString('base64');
+  };
+  const good = { at: Date.now(), session_id: 'c', hook_event_name: 'Stop' };
+  const notes = [seal(good), seal({ ...good, session_id: 'old', at: Date.now() - 3_600_000 }), seal(good, cloud.newLink().key), 'junk'];
+  const body = notes.map((message, i) => `${JSON.stringify({ id: `m${i}`, event: 'message', message })}\n`).join('');
+  const got = [];
+  const stop = cloud.follow(link, (e) => got.push(e), { retryMs: 1e6, fetcher: async () => new Response(body) });
+  await new Promise((r) => { setTimeout(r, 50); });
+  stop();
+  assert.deepEqual(got.map((e) => [e.session_id, e.cloud]), [['c', true]]);
+  assert.ok(cloud.setupScript(link).includes(link.topic));
+});
+
+test('perch: the box comes from the field, or the window, and only while in sight', () => {
+  const { boxFrom } = require('../src/perch');
+  const window = [0, 0, 1536, 909];
+  assert.deepEqual(boxFrom({ window, field: [380, 840, 700, 20], above: [] }), { x: 364, y: 828, width: 732, height: 44 });
+  assert.deepEqual(boxFrom({ window }), { x: 524, y: 828, width: 768, height: 44 });
+  assert.equal(boxFrom({}), null);
+  assert.equal(boxFrom({ window, above: [[0, 0, 1536, 909]] }), null); // Chrome over it
+  assert.ok(boxFrom({ window, above: [[0, 0, 400, 300], [1200, 700, 200, 200]] })); // windows elsewhere
+  const half = (r) => ({ x: r.x / 2, y: r.y / 2, width: r.width / 2, height: r.height / 2 });
+  assert.equal(boxFrom({ window: [0, 0, 3072, 1818] }, half).y, 828); // a 200% screen
+});

@@ -24,10 +24,19 @@ jobs:
           cache: npm
       - run: npm ci
       - run: npm test
+      # The real thing, on a real desktop
+      - if: runner.os != 'Linux'
+        run: node test/desktop/perch.js
+        timeout-minutes: 5
+      - if: always() && runner.os != 'Linux'
+        uses: actions/upload-artifact@v4
+        with:
+          name: desktop-test-${{ runner.os }}
+          path: dist/desktop-test
       - run: npm run dist
       - uses: actions/upload-artifact@v4
         with:
-          name: ${{ matrix.os }}
+          name: app-${{ matrix.os }}
           path: |
             dist/Claude-Crab-*
             !dist/*.blockmap
@@ -45,6 +54,7 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           path: out
+          pattern: 'app-*'
           merge-multiple: true
       - env:
           GH_TOKEN: ${{ github.token }}

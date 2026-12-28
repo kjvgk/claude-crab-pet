@@ -12,8 +12,14 @@ const { install, uninstall } = require('./settings');
 const { fetchUsage, signIn, fetchApiCost } = require('./account');
 const { statusCommand, runOriginal, defaultText } = require('./statusline');
 const platform = require('./platform');
+const { Stage } = require('./stage');
+const { PET_LINES } = require('./moods');
+const { Memory } = require('./memory');
+const { Transcripts } = require('./transcripts');
+const cloud = require('./cloud');
+const perch = require('./perch');
 
-const WIDTH = 380;
+const WIDTH = 640; // the crab's stage; the cards keep to the right of it
 const HEIGHT = 900;
 const NOTICE_MS = 15_000; // how long a finished skill notice stays
 const claudeDir = process.env.CLAUDE_CONFIG_DIR || path.join(os.homedir(), '.claude');
@@ -28,7 +34,8 @@ platform.fixPath();
 const dataDir = app.getPath('userData');
 const configFile = path.join(dataDir, 'config.json');
 // connect: null until the user has answered the first-run question
-let config = { connect: null, port: 47615, token: randomBytes(24).toString('hex'), statusLine: null, limits: null, apiKey: null, choice: NOTHING, applied: {}, hat: true };
+let config = { connect: null, port: 47615, token: randomBytes(24).toString('hex'), statusLine: null, limits: null, apiKey: null, choice: NOTHING, applied: {}, hat: true,
+  wander: true, perch: true, sound: false, focus: false, motion: false, display: null, cloud: null };
 let connectError = null;
 let account = 'checking'; // see fetchUsage()
 let api = { month: null, error: null };
@@ -41,6 +48,35 @@ const server = createServer({
   getToken: () => config.token,
   statusText: (event) => (config.statusLine?.command ? runOriginal(config.statusLine.command, event) : defaultText(event)),
 });
+
+const stage = new Stage({ force: process.env.CRAB_SEASON });
+const memory = new Memory(path.join(dataDir, 'memory.json'), process.env.CRAB_MEMORY !== 'off');
+const transcripts = new Transcripts(path.join(claudeDir, 'projects'), (event) => state.handle(event));
+let cloudHeard = null;
+let stopCloud = null;
+
+function act() {
+  const changed = stage.update(state.actor());
+  if (changed) push();
+}
+state.on('session', (session) => {
+  const line = memory.welcome(session);
+  if (line) setTimeout(() => { stage.say(line); push(); }, 50); // once his look for it is up
+});
+state.on('turn', (session) => {
+  const level = memory.finish(session);
+  act();
+  if (level) stage.say(`Level ${level}! This shell is getting snug.`);
+});
+
+function followCloud() {
+  stopCloud?.();
+  stopCloud = config.cloud && cloud.follow(config.cloud, (event) => {
+    cloudHeard = Date.now();
+    state.handle(event);
+    push();
+  });
+}
 
 function loadConfig() {
   fs.mkdirSync(dataDir, { recursive: true });
@@ -91,6 +127,13 @@ function push() {
       choice: config.choice,
       models: MODELS,
       hat: config.hat,
+      look: stage.view(),
+      petLines: PET_LINES,
+      level: memory.view(),
+      perched: Boolean(seat),
+      options: { perch: config.perch, canPerch: perch.SUPPORTED, wander: config.wander && !platform.WAYLAND, canWander: !platform.WAYLAND, sound: config.sound, focus: config.focus, motion: config.motion },
+      screens: screen.getAllDisplays().length,
+      cloud: { on: Boolean(config.cloud), heard: cloudHeard, host: new URL(cloud.RELAY).hostname },
       skill: skillNotice,
       openAtLogin: app.isPackaged ? platform.opensAtLogin(app) : null,
     });
@@ -149,10 +192,64 @@ function removeApiKey() {
 
 const MINUTE = 60_000;
 
-function place() {
-  const area = screen.getPrimaryDisplay().workArea;
+function spot() {
+  if (seat) {
+    const area = screen.getDisplayMatching(seat).workArea;
+    const width = Math.round(Math.min(WIDTH, seat.width));
+    const bottom = Math.round(seat.y);
+    const height = Math.min(HEIGHT, bottom - area.y);
+    return { x: Math.round(seat.x + seat.width) - width, y: bottom - height, width, height };
+  }
+  const display = screen.getAllDisplays().find((d) => d.id === config.display) || screen.getPrimaryDisplay();
+  const area = display.workArea;
   const height = Math.min(HEIGHT, area.height);
-  win.setBounds({ x: area.x + area.width - WIDTH, y: area.y + area.height - height, width: WIDTH, height });
+  const width = Math.min(WIDTH, area.width);
+  return { x: area.x + area.width - width, y: area.y + area.height - height, width, height };
+}
+
+let moving = null;
+function place(smooth) {
+  if (!win || win.isDestroyed()) return;
+  clearInterval(moving);
+  const to = spot();
+  const from = win.getBounds();
+  if (smooth !== true) { win.setBounds(to); return; }
+  // Keep the size he arrives with and slide his feet over, so nothing is redrawn on the way.
+  const start = Date.now();
+  const dx = from.x + from.width - to.x - to.width;
+  const dy = from.y + from.height - to.y - to.height;
+  moving = setInterval(() => {
+    const t = Math.min(1, (Date.now() - start) / 420);
+    const left = (1 - t) ** 3;
+    if (win.isDestroyed()) return clearInterval(moving);
+    win.setBounds({ ...to, x: Math.round(to.x + dx * left), y: Math.round(to.y + dy * left) });
+    if (t === 1) clearInterval(moving);
+  }, 16);
+}
+
+// The Claude desktop app's prompt box, while it is in sight and he may sit on it.
+let seat = null;
+let stopPerch = null;
+let seatTimer;
+const toPoints = process.platform === 'win32' ? (r) => screen.screenToDipRect(null, r) : undefined;
+function onReport(report) {
+  const next = perch.boxFrom(report, toPoints);
+  clearTimeout(seatTimer);
+  if (seat && next) { // the app was moved, or the box grew: stay on it
+    if (['x', 'y', 'width'].every((k) => Math.abs(seat[k] - next[k]) < 1)) return;
+    seat = next;
+    place();
+    return;
+  }
+  if (!seat && !next) return;
+  // Wait a moment before going anywhere, in case a window is only passing by.
+  seatTimer = setTimeout(() => { seat = next; place(true); push(); }, 350);
+}
+function followApp() {
+  stopPerch?.();
+  stopPerch = null;
+  if (config.perch) stopPerch = perch.watch(dataDir, onReport);
+  else onReport({});
 }
 
 function createWindow() {
@@ -162,7 +259,7 @@ function createWindow() {
     minimizable: false, maximizable: false, fullscreenable: false, skipTaskbar: true, alwaysOnTop: true,
     focusable: false, // clicks work, but the crab never takes the keyboard from what you are typing in
     acceptFirstMouse: true, ...(process.platform === 'darwin' && { type: 'panel' }), // macOS: stays over full-screen apps
-    webPreferences: { preload: path.join(__dirname, 'preload.js'), sandbox: true, backgroundThrottling: false, spellcheck: false },
+    webPreferences: { preload: path.join(__dirname, 'preload.js'), sandbox: true, backgroundThrottling: false, spellcheck: false, autoplayPolicy: 'no-user-gesture-required' },
   });
   const onTop = () => win.setAlwaysOnTop(true, 'screen-saver');
   onTop();
@@ -173,14 +270,14 @@ function createWindow() {
   win.webContents.on('will-navigate', (e) => e.preventDefault());
   win.loadFile(path.join(__dirname, 'ui', 'index.html'));
   win.webContents.on('did-finish-load', push);
-  win.once('ready-to-show', () => { place(); win.showInactive(); });
-  for (const event of ['display-metrics-changed', 'display-added', 'display-removed']) screen.on(event, place);
+  win.once('ready-to-show', () => { place(); win.showInactive(); followApp(); });
+  for (const event of ['display-metrics-changed', 'display-added', 'display-removed']) screen.on(event, () => place());
 }
 
 // The window is mostly empty space. Watching the pointer (rather than relying on forwarded mouse
 // events) also works while a file is being dragged over, which is how skills are dropped.
-let regions = { hit: [], near: null };
-let pointer = { over: false, near: false };
+let regions = { hit: [], near: null, sight: null };
+let pointer = { over: false, near: false, x: 0, y: 0 };
 const inside = (r, x, y) => r && x >= r.x && x < r.x + r.width && y >= r.y && y < r.y + r.height;
 
 function watchPointer() {
@@ -189,15 +286,17 @@ function watchPointer() {
   const bounds = win.getContentBounds();
   const x = cursor.x - bounds.x;
   const y = cursor.y - bounds.y;
-  const next = { over: regions.hit.some((r) => inside(r, x, y)), near: inside(regions.near, x, y) };
+  const next = { over: regions.hit.some((r) => inside(r, x, y)), near: inside(regions.near, x, y), x, y };
   if (next.over !== pointer.over) win.setIgnoreMouseEvents(!next.over);
-  if (next.over !== pointer.over || next.near !== pointer.near) win.webContents.send('pointer', next);
+  // His eyes follow the pointer while it is around.
+  const moved = (next.x !== pointer.x || next.y !== pointer.y) && inside(regions.sight, x, y);
+  if (next.over !== pointer.over || next.near !== pointer.near || moved || inside(regions.sight, pointer.x, pointer.y) !== inside(regions.sight, x, y)) win.webContents.send('pointer', next);
   pointer = next;
 }
 
 const rect = (r) => r && { x: Number(r.x), y: Number(r.y), width: Number(r.width), height: Number(r.height) };
 ipcMain.on('regions', (_, next) => {
-  regions = { hit: (next?.hit || []).slice(0, 20).map(rect), near: rect(next?.near), stream: rect(next?.stream) };
+  regions = { hit: (next?.hit || []).slice(0, 20).map(rect), near: rect(next?.near), sight: rect(next?.sight), stream: rect(next?.stream) };
   // Wayland does not say where the pointer is, so there the window is cut to what it shows.
   if (platform.WAYLAND && win && !win.isDestroyed()) win.setShape(platform.shape(regions, win.getContentBounds()));
 });
@@ -209,6 +308,33 @@ ipcMain.on('choose', (_, patch) => {
   push();
 });
 ipcMain.on('hat', () => { config.hat = !config.hat; saveConfig(); push(); });
+ipcMain.on('option', (_, name) => {
+  if (!['wander', 'perch', 'sound', 'focus', 'motion'].includes(name)) return;
+  config[name] = !config[name];
+  if (name === 'perch') followApp();
+  saveConfig();
+  push();
+});
+ipcMain.on('screen', () => {
+  const all = screen.getAllDisplays();
+  const now = all.findIndex((d) => d.id === screen.getDisplayMatching(win.getBounds()).id);
+  config.display = all[(now + 1) % all.length].id;
+  saveConfig();
+  place();
+});
+ipcMain.on('cloud', (_, action) => {
+  if (action === 'copy') {
+    config.cloud ??= cloud.newLink();
+    clipboard.writeText(cloud.setupScript(config.cloud));
+  } else if (action === 'stop') {
+    config.cloud = null;
+    cloudHeard = null;
+    for (const s of [...state.sessions.values()]) if (s.cloud) state.handle({ session_id: s.id, hook_event_name: 'SessionEnd' });
+  }
+  saveConfig();
+  followCloud();
+  push();
+});
 
 // A dropped skill: { stage: 'confirm' | 'done' | 'error', ... } while the bubble shows.
 let skillNotice = null;
@@ -295,7 +421,11 @@ app.whenReady().then(async () => {
   if (config.limits?.rows) state.limits = config.limits;
   if (config.connect) connect();
   else saveConfig();
-  state.on('change', push);
+  stage.update(state.actor());
+  state.on('change', () => { act(); push(); });
+  setInterval(act, 1000); // scenes, dozing and results that expire change with no event
+  setInterval(() => { if (config.connect) transcripts.poll(); }, 1500);
+  followCloud();
   session.defaultSession.setSpellCheckerLanguages([]); // no dictionary downloads; nothing here is typed
   app.dock?.hide(); // macOS: a widget, not an app in the Dock
   createWindow();
@@ -311,6 +441,8 @@ app.whenReady().then(async () => {
 
 app.on('window-all-closed', () => app.quit());
 app.on('will-quit', () => {
+  stopCloud?.();
+  stopPerch?.();
   state.dropPermissions(); // hand open requests back to Claude
   if (config.connect) disconnect();
   config.limits = state.limits;

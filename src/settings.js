@@ -4,7 +4,8 @@ const path = require('node:path');
 const { applyChoice, NOTHING } = require('./choice');
 
 const MARK = '/claude-crab/';
-const EVENTS = ['UserPromptSubmit', 'PreToolUse', 'PostToolUse', 'PermissionRequest', 'Notification', 'Stop', 'StopFailure',
+const EVENTS = ['UserPromptSubmit', 'PreToolUse', 'PostToolUse', 'PostToolUseFailure', 'PermissionRequest', 'Notification',
+  'SubagentStart', 'SubagentStop', 'PreCompact', 'PostCompact', 'Stop', 'StopFailure',
   'Interrupt', 'SessionEnd', 'PostModelSwitch', 'TaskCreated', 'TaskCompleted'];
 const PERMISSION_TIMEOUT = 3600; // seconds a permission bubble may wait for a click
 

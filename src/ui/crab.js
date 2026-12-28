@@ -1,47 +1,67 @@
-// The crab, drawn on a pixel grid: 1 unit = 1 pixel-art cell, body is 16 cells wide.
-const SVG = 'http://www.w3.org/2000/svg';
+// Puts the crab on his stage and keeps track of where he is. The drawing itself is in art.js.
+// The page sizes him: 120 px tall in his corner, 60 on the prompt box.
 
-// One path per colour, so no hairline seams show between cells while it squashes and tilts.
-function pixels(cls, rects) {
-  const path = document.createElementNS(SVG, 'path');
-  path.setAttribute('class', cls);
-  path.setAttribute('d', rects.map(([x, y, w, h]) => `M${x} ${y}h${w}v${h}h${-w}z`).join(''));
-  return path;
-}
+class Crab {
+  constructor(host) {
+    this.host = host;
+    this.root = host.attachShadow({ mode: 'open' });
+    this.shown = '';
+  }
 
-function group(cls, ...children) {
-  const g = document.createElementNS(SVG, 'g');
-  g.setAttribute('class', cls);
-  g.append(...children);
-  return g;
-}
+  // Draws a look. The same look is left alone, so its scene plays on; a new one walks on from where he stands.
+  draw(look, { home, move, lights }) {
+    const { mood, take, season, year, trait, n } = look;
+    const counts = mood === 'sub' ? n.subs : mood === 'build' ? n.files : 0;
+    const key = JSON.stringify([mood, take, season, year, trait, counts, home, move, lights]);
+    if (key === this.shown) return;
+    const from = this.shown ? this.position() : 1;
+    this.shown = key;
+    const art = Art.stageArt({ mood, take, season, year, trait, n, home, move, lights, from });
+    this.root.innerHTML = `<style>:host{display:block}svg{overflow:visible;display:block}</style>${art}`;
+    this.zone = this.root.querySelector('.st-zc');
+  }
 
-const HAT = [[8, -8, 7, 1], [6, -7, 11, 1], [5, -6, 13, 1], [3, -5, 15, 1], [2, -4, 14, 1], [1, -3, 15, 1]];
-const FUR = [[-1, -2, 18, 2], [16, -5, 3, 3]];
+  // His box on the screen.
+  box() { return this.zone.getBoundingClientRect(); }
 
-function crabSvg() {
-  // Eyes squeezed into > and <, one cell per step.
-  const chevron = (x, dir) => [0, 1, 2, 1, 0].map((dx, i) => [x + dx * dir, 2 + i, 1, 1]);
-  const svg = document.createElementNS(SVG, 'svg');
-  svg.setAttribute('viewBox', '-4 -8 24 24');
-  svg.setAttribute('aria-hidden', 'true');
-  svg.append(
-    pixels('leg leg-a', [[0, 11, 2, 5], [10, 11, 2, 5]]),
-    pixels('leg leg-b', [[4, 11, 2, 5], [14, 11, 2, 5]]),
-    group('upper',
-      pixels('body', [[0, 0, 16, 12], [-4, 4, 4, 4], [16, 4, 4, 4]]),
-      pixels('eyes eyes-open', [[2, 2, 2, 2], [12, 2, 2, 2]]),
-      pixels('eyes eyes-smile', [...chevron(2, 1), ...chevron(13, -1)]),
-      group('santa', pixels('hat', HAT), pixels('fur', FUR))),
-  );
-  return svg;
+  // 0 at the left end of the stage, 1 at home on the right.
+  position() {
+    const stage = this.host.getBoundingClientRect();
+    const box = this.box();
+    const scale = stage.height / Art.HEIGHT;
+    const room = stage.width - Art.WIDTH * scale;
+    return room > 1 ? Math.min(1, Math.max(0, (box.x - 8 * scale - stage.x) / room)) : 1;
+  }
+
+  // Eyes and a slight lean, from where the pointer is; null looks straight ahead.
+  lookAt(point) {
+    const { style } = this.host;
+    if (!point) { for (const p of ['--ex', '--ey', '--shy']) style.removeProperty(p); return; }
+    const box = this.box();
+    const dx = point.x - (box.x + box.width / 2);
+    const dy = point.y - (box.y + box.height / 2);
+    const far = Math.hypot(dx, dy) || 1;
+    const over = Math.abs(dx) < box.width / 2 && Math.abs(dy) < box.height / 2;
+    style.setProperty('--ex', `${(1.5 * dx / Math.max(far, 40)).toFixed(2)}px`);
+    style.setProperty('--ey', `${(1.2 * dy / Math.max(far, 40)).toFixed(2)}px`);
+    style.setProperty('--shy', over || Math.abs(dx) > 110 ? '0px' : `${dx > 0 ? -3 : 3}px`);
+  }
 }
 
 // The little hat on the button that takes the santa hat off and puts it back.
 function hatIcon() {
+  const SVG = 'http://www.w3.org/2000/svg';
   const svg = document.createElementNS(SVG, 'svg');
   svg.setAttribute('viewBox', '-2 -10 23 12');
   svg.setAttribute('aria-hidden', 'true');
-  svg.append(pixels('hat', HAT), pixels('fur', FUR));
+  for (const [cls, d] of [
+    ['hat', 'M8-8h7v1h-7zM6-7h11v1h-11zM5-6h13v1h-13zM3-5h15v1h-15zM2-4h14v1h-14zM1-3h15v1h-15z'],
+    ['fur', 'M-1-2h18v2h-18zM16-5h3v3h-3z'],
+  ]) {
+    const path = document.createElementNS(SVG, 'path');
+    path.setAttribute('class', cls);
+    path.setAttribute('d', d);
+    svg.append(path);
+  }
   return svg;
 }

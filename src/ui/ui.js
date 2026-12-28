@@ -1,11 +1,14 @@
 const $ = (id) => document.getElementById(id);
 const crab = $('crab');
+const actor = new Crab(crab);
+const say = $('say');
+const murmurs = $('murmurs');
+const stack = $('stack');
 const panel = $('panel');
 const bubble = $('bubble');
 const hatButton = $('hat');
 const float = $('float');
 const stream = $('stream');
-crab.append(crabSvg());
 hatButton.append(hatIcon());
 const calm = matchMedia('(prefers-reduced-motion: reduce)');
 
@@ -15,6 +18,8 @@ const ARM_MS = 500; // a new request ignores clicks this long, so it can't catch
 let view = null;
 let open = false;
 let shownPermission = null;
+let shownSkill = null;
+let murmur = null; // his lines while he sits on the prompt box
 let menuOpen = false; // the model list
 let olderModels = false;
 let near = false; // the pointer is by the crab
@@ -95,6 +100,19 @@ function skillBubble(skill) {
   return [el('p', 'headline', skill.message), buttons(button('OK', 'button', answer('cancel')))];
 }
 
+// "4 min", once it is worth saying.
+function lasted(since) {
+  const minutes = Math.floor((Date.now() - since) / 60_000);
+  return minutes < 1 ? '' : minutes < 60 ? `${minutes} min` : `${Math.floor(minutes / 60)} h ${minutes % 60} min`;
+}
+
+// His own words: the newest line, and the one before it dimmer.
+function caption() {
+  const node = el('div', 'caption');
+  node.append(...view.look.log.map((line) => el('p', '', line)));
+  return node;
+}
+
 function sessionRow(s) {
   const row = el('div', 'row');
   row.append(el('p', 'headline', `${s.project} ${PHRASES[s.status]}`));
@@ -105,6 +123,7 @@ function sessionRow(s) {
 
 function renderBubble() {
   const p = view.permission;
+  murmur = null;
   if (p) {
     // Leave an unchanged request alone, so its buttons and scroll position survive updates.
     if (shownPermission === p.id) {
@@ -115,6 +134,7 @@ function renderBubble() {
       bubble.replaceChildren(...askBubble(p));
     }
     shownPermission = p.id;
+    shownSkill = null;
     bubble.className = 'card ask';
     bubble.hidden = false;
     return;
@@ -122,23 +142,53 @@ function renderBubble() {
   shownPermission = null;
   const drop = dragging ? [el('p', 'headline', 'Drop it on me'), el('p', 'soft', 'A SKILL.md file, or a skill folder.')] : null;
   if (drop || view.skill) {
-    bubble.className = view.skill && !drop ? 'card ask' : 'card';
-    bubble.replaceChildren(...(drop || skillBubble(view.skill)));
+    const about = JSON.stringify(drop ? 'drop' : view.skill);
+    if (bubble.hidden || shownSkill !== about) { // an unchanged one keeps its buttons
+      bubble.className = view.skill && !drop ? 'card ask' : 'card';
+      bubble.replaceChildren(...(drop || skillBubble(view.skill)));
+    }
+    shownSkill = about;
     bubble.hidden = false;
     return;
   }
+  shownSkill = null;
   if (view.connect === null || (view.connectError && !open)) {
     bubble.className = 'card ask';
     bubble.replaceChildren(...connectBubble());
     bubble.hidden = false;
     return;
   }
-  const active = view.sessions.filter((s) => s.status !== 'idle'
-    && (!['done', 'error'].includes(s.status) || Date.now() - s.at < NOTICE_MS));
-  bubble.hidden = open || !active.length;
+  let active = view.sessions.filter((s) => s.status !== 'idle'
+    && (!['done', 'error'].includes(s.status) || Date.now() - s.at < NOTICE_MS)
+    && !(view.options.focus && s.status === 'working'));
+  const low = lowLimit();
+  // On the prompt box his words go beside him, so the chat stays readable.
+  murmur = view.perched && !open && active.length ? view.look.log : null;
+  if (murmur) active = [];
+  bubble.hidden = open || !(active.length || low);
   if (bubble.hidden) return; // keep the old words while it shrinks away
   bubble.className = 'card';
-  bubble.replaceChildren(...active.slice(0, 3).map(sessionRow));
+  bubble.replaceChildren(...(low ? [lowRow(low)] : []), ...active.slice(0, 3).map(sessionRow));
+  if (active.length) bubble.append(caption());
+}
+
+// A plan limit that is nearly used up: said once at 80% and once at 95% of each window.
+const warned = new Map();
+function lowLimit() {
+  for (const row of view.limits?.rows || []) {
+    const mark = row.used >= 95 ? 95 : row.used >= 80 ? 80 : 0;
+    if (!mark || (row.resetsAt && row.resetsAt < Date.now())) continue;
+    const key = `${row.kind} ${row.label} ${mark} ${Math.round((row.resetsAt || 0) / 600_000)}`;
+    if (!warned.has(key)) warned.set(key, Date.now());
+    if (Date.now() - warned.get(key) < NOTICE_MS) return row;
+  }
+  return null;
+}
+function lowRow({ label, used, resetsAt }) {
+  const row = el('div', 'row');
+  row.append(el('p', 'headline', `${label}: ${Math.max(0, Math.round(100 - used))}% left`));
+  if (resetsAt) row.append(el('p', 'soft', `Resets ${when(new Date(resetsAt))}`));
+  return row;
 }
 
 const usd = (n) => n.toLocaleString('en-US', { style: 'currency', currency: 'USD' });
@@ -278,7 +328,64 @@ function buildPicker() {
 const head = el('div');
 const picker = buildPicker();
 const rest = el('div');
-panel.append(head, picker, rest);
+const extras = buildExtras();
+panel.append(head, picker, rest, extras);
+
+// Built once, like the selector, so the switches slide.
+function buildExtras() {
+  const node = el('div');
+  const { send } = window.bridge;
+
+  const level = el('p', 'pair');
+  const levelName = el('span');
+  const points = el('span', 'soft');
+  level.append(levelName, points);
+  const meter = el('div', 'meter');
+  const fill = el('i');
+  meter.append(fill);
+
+  const toggles = [
+    ['wander', 'Wander along the screen'], ['perch', 'Sit on the prompt box while the Claude app is in sight'], ['focus', 'Focus mode: only questions, errors and finished work'],
+    ['sound', 'Chime when Claude needs you or finishes'], ['motion', 'Move even with system animations off'],
+  ].map(([name, label]) => {
+    const toggle = option(button('', 'toggle', () => send('option', name)), 'switch', false);
+    toggle.append(el('span', '', label), el('i'));
+    return [name, toggle];
+  });
+  const move = button('Move to the next screen', 'link', () => send('screen'));
+
+  const about = el('p', 'soft');
+  const steps = el('ol', 'soft');
+  for (const step of ['In Claude, open your cloud environment’s settings.', 'Paste into Setup script.', '', 'Save, then start a new cloud session.']) steps.append(el('li', '', step));
+  const copy = button('', 'button', () => { copied = true; send('cloud', 'copy'); render(true); });
+  const stop = button('Stop following', 'button', () => { copied = false; send('cloud', 'stop'); });
+  let copied = false;
+  const cloudButtons = buttons(copy, stop);
+
+  node.append(el('h3', '', 'Crab'), level, meter, ...toggles.map(([, toggle]) => toggle), move,
+    el('h3', '', 'Cloud sessions'), about, steps, cloudButtons);
+
+  node.update = () => {
+    const { n, points: have, from, to } = view.level;
+    levelName.textContent = `Level ${n}`;
+    points.textContent = `${to - have} points to level ${n + 1}`;
+    fill.style.width = `${Math.round(100 * (have - from) / (to - from))}%`;
+    for (const [name, toggle] of toggles) toggle.setAttribute('aria-checked', view.options[name]);
+    toggles[0][1].hidden = !view.options.canWander;
+    toggles[1][1].hidden = !view.options.canPerch;
+    toggles[4][1].hidden = !calm.matches;
+    move.hidden = view.screens < 2;
+    const { on, heard, host } = view.cloud;
+    about.textContent = !on
+      ? `They run on Anthropic’s servers, so I need a small script there. It sends me encrypted notes through ${host}: the project’s name and what Claude is doing, never your code or messages.`
+      : heard ? `Last heard ${when(new Date(heard))}. Answer their questions in Claude.` : 'Nothing heard yet.';
+    steps.hidden = !(on && (copied || !heard));
+    steps.children[2].textContent = `Under Network access, add ${host} to the allowed domains.`;
+    copy.textContent = on ? (copied ? 'Copied. Copy again' : 'Copy setup script') : 'Follow cloud sessions';
+    stop.hidden = !on;
+  };
+  return node;
+}
 
 function renderPanel() {
   // A question gets all the room, then the panel returns.
@@ -287,7 +394,7 @@ function renderPanel() {
   const current = view.sessions.find((s) => s.model);
   head.replaceChildren(
     el('h2', '', current ? current.model : 'No model in use yet'),
-    el('p', 'soft', current ? `Model in ${current.project}` : 'I only see sessions that run on this computer. Cloud sessions are invisible to me: start a Local one in the Code tab.'),
+    el('p', 'soft', current ? `Model in ${current.project}` : view.cloud.on ? 'Waiting for a local or cloud session to do something.' : 'I follow sessions that run on this computer. To follow cloud ones too, see “Cloud sessions” below.'),
   );
   picker.update();
 
@@ -319,11 +426,20 @@ function renderPanel() {
 
   if (view.sessions.length) {
     nodes.push(el('h3', '', 'Projects'));
-    nodes.push(...view.sessions.slice(0, 5).map((x) => pair(x.project, PHRASES[x.status].replace(/^(is|has) /, '').replace(/^./, (c) => c.toUpperCase()), 'session')));
+    nodes.push(...view.sessions.slice(0, 6).map((x) => {
+      const status = PHRASES[x.status].replace(/^(is|has) /, '').replace(/^./, (c) => c.toUpperCase());
+      const time = ['working', 'question', 'attention'].includes(x.status) ? lasted(x.since) : '';
+      const row = pair(x.cloud ? `${x.project} (cloud)` : x.project, time ? `${status}, ${time}` : status, 'session');
+      row.firstElementChild.prepend(el('i', `dot ${x.status}`));
+      return row;
+    }));
   }
 
   const { scrollTop } = panel;
-  rest.replaceChildren(...nodes, footer());
+  rest.replaceChildren(...nodes);
+  extras.update();
+  extras.querySelector('footer')?.remove();
+  extras.append(footer());
   panel.scrollTop = scrollTop;
 }
 
@@ -338,50 +454,93 @@ function render(force) {
   if (!view || (pressed && force !== true)) return;
   renderPanel();
   renderBubble();
-  crab.classList.toggle('smile', open || dragging || giggling || view.skill?.stage === 'done');
+  crab.classList.toggle('smile', open || dragging || giggling || petted || view.skill?.stage === 'done');
   crab.classList.toggle('giggle', giggling);
   crab.classList.toggle('hungry', dragging);
   crab.classList.toggle('bare', !view.hat);
-  crab.classList.toggle('asking', Boolean(view.permission));
-  crab.classList.toggle('working', !view.permission && view.sessions.some((s) => s.status === 'working'));
-  crab.setAttribute('aria-expanded', open);
+  actor.zone?.setAttribute('aria-expanded', open);
+  document.documentElement.classList.toggle('move', view.options.motion);
+  document.documentElement.classList.toggle('perched', view.perched);
+  setFlowing(Boolean(view.connect && view.choice.ultracode));
+  drawCrab();
+  chime();
   hatButton.classList.toggle('shown', near || open);
   hatButton.classList.toggle('bare-head', !view.hat);
   hatButton.title = view.hat ? 'Take the hat off' : 'Put the hat on';
   hatButton.setAttribute('aria-label', hatButton.title);
-  setFlowing(Boolean(view.connect && view.choice.ultracode));
   fillButton(performance.now()); // drawn at once, so the button never flashes empty
-  sendRegions();
+  follow();
 }
 
-
-
-// Squash, spring up, settle.
-function boing() {
-  if (calm.matches) return;
-  crab.firstElementChild.animate([
-    { transform: 'scale(1.08, .9)' },
-    { transform: 'scale(.93, 1.1) translateY(-7px)', offset: 0.3 },
-    { transform: 'scale(1.05, .95)', offset: 0.62 },
-    { transform: 'scale(.98, 1.02)', offset: 0.82 },
-    { transform: 'scale(1, 1)' },
-  ], { duration: 460, easing: 'ease-out' });
+// Cards point at his spot on the right, so he comes home while one needs an answer. While he springs back
+// from a click he is left alone: a new drawing would cut that short.
+let busyUntil = 0;
+function drawCrab() {
+  const wait = busyUntil - performance.now();
+  if (actor.shown && dragging) return; // he waits where he is
+  if (actor.shown && (wait > 0 || pressedAt)) { setTimeout(render, Math.max(50, wait)); return; }
+  const home = open || Boolean(view.permission || view.skill) || flowing || view.connect === null || !view.options.wander;
+  actor.draw(view.look, { home, move: view.options.motion, lights: view.options.wander && !flowing && !view.perched });
+  actor.zone.setAttribute('role', 'button');
+  actor.zone.setAttribute('aria-label', `Claude Crab: ${view.look.meaning}`);
 }
 
-crab.addEventListener('click', () => {
+let heard = null; // what the last chime was about
+function chime() {
+  const [first] = view.sessions;
+  const now = view.permission ? `ask ${view.permission.id}` : first && `${first.status} ${first.id}`;
+  const before = heard;
+  heard = now;
+  if (!view.options.sound || before === null || now === before || !now) return;
+  const kind = now.split(' ')[0];
+  const tune = { ask: 'ask', question: 'ask', attention: 'ask', done: 'done', error: 'error' }[kind];
+  if (tune) Sound.play(tune);
+}
+
+// A click opens the panel. Pressing longer is petting: he purrs, and thanks you when you let go.
+const HOLD_MS = 450;
+let pressedAt = 0;
+let petted = false;
+let sayUntil = 0;
+crab.addEventListener('pointerdown', () => { pressedAt = performance.now(); });
+addEventListener('pointerup', (e) => {
+  if (!pressedAt) return;
+  const held = performance.now() - pressedAt;
+  pressedAt = 0;
+  busyUntil = performance.now() + 950;
+  if (held >= HOLD_MS) return thank();
+  if (!e.composedPath().includes(crab)) return;
   open = !open;
   menuOpen = false;
   if (open) window.bridge.send('opened');
-  boing();
+  setTimeout(render, 0, true);
+}, true);
+addEventListener('pointercancel', () => { pressedAt = 0; });
+
+function thank() {
+  const { petLines } = view;
+  speak(petLines[Math.floor(Math.random() * petLines.length)]);
+  petted = true;
   render(true);
-});
+  setTimeout(() => { petted = false; render(true); }, 1400);
+}
+
+// Words beside him: a thank-you, or what he is doing while the pointer is on him.
+function speak(line) {
+  say.textContent = line;
+  sayUntil = performance.now() + 2400;
+}
 hatButton.addEventListener('click', () => window.bridge.send('hat'));
 
 // A wiggle over the crab makes him giggle until a moment after it stops.
 const pet = petDetector();
 let giggling = false;
 let giggleTimer;
-const setGiggling = (on) => { giggling = on; render(true); };
+const setGiggling = (on) => {
+  giggling = on;
+  if (on) speak(view.petLines[Math.floor(Math.random() * view.petLines.length)]);
+  render(true);
+};
 crab.addEventListener('mousemove', (e) => {
   if (!pet(e.screenX, performance.now())) return;
   clearTimeout(giggleTimer);
@@ -428,33 +587,62 @@ const box = (node, pad = 0) => {
   return { x: r.x - pad, y: r.y - pad, width: r.width + 2 * pad, height: r.height + 2 * pad };
 };
 let sent = '';
-function sendRegions() {
+function sendRegions(crabBox) {
   const solid = [...document.querySelectorAll('.card:not([hidden])')].map((node) => box(node));
-  const crabBox = box($('dock').querySelector('#float'), 6);
   solid.push(crabBox);
   if (hatButton.classList.contains('shown')) solid.push(box(hatButton, 4));
-  // Near: the crab and the spot beside it where the hat button appears.
-  const nearBox = { x: crabBox.x - 44, y: crabBox.y, width: crabBox.width + 44, height: crabBox.height };
-  const next = { hit: solid, near: nearBox, stream: flowing ? box(stream) : null };
-  const text = JSON.stringify(next);
-  if (text !== sent) window.bridge.send('regions', next);
+  const around = (pad) => ({ x: crabBox.x - pad, y: crabBox.y - pad, width: crabBox.width + 2 * pad, height: crabBox.height + 2 * pad });
+  // Near: the crab and the spot beside him where the hat button appears. Sight: where his eyes follow the pointer.
+  const near = { x: crabBox.x - 36, y: crabBox.y, width: crabBox.width + 36, height: crabBox.height };
+  const next = { hit: solid, near, sight: around(260), stream: flowing ? box(stream) : null };
+  const text = JSON.stringify(next, (_, v) => (typeof v === 'number' ? Math.round(v) : v));
+  if (text !== sent) window.bridge.send('regions', JSON.parse(text));
   sent = text;
 }
-addEventListener('transitionend', sendRegions);
-setInterval(sendRegions, 400); // the stream moves the crab, and animations move the cards
 
-// Wayland: the main process cannot follow the pointer, but the cut-out window gets ordinary mouse events.
-if (navigator.userAgent.includes('Linux')) {
-  addEventListener('mousemove', (e) => {
-    const next = e.clientY > innerHeight - 110 && e.clientX > innerWidth - 160;
-    if (next !== near) { near = next; render(); }
-  });
-  document.documentElement.addEventListener('mouseleave', () => { near = false; render(); });
+// He walks, so his click area, the hat button and his words walk with him.
+function follow() {
+  if (!actor.zone) return;
+  const r = actor.box();
+  const dock = $('dock').getBoundingClientRect();
+  hatButton.style.top = view.perched ? '-6px' : '';
+  sendRegions({ x: r.x - 6, y: r.y - 6, width: r.width + 12, height: r.height + 12 });
+  hatButton.style.left = `${Math.max(0, r.x - dock.x - 30)}px`;
+  const right = r.x + r.width / 2 > innerWidth / 2;
+  const over = pointer?.over && !open && !dragging && !flowing;
+  if (performance.now() > sayUntil && over) say.textContent = view.look.meaning;
+  say.hidden = !(over || performance.now() < sayUntil);
+  say.style.left = right ? 'auto' : `${r.right - dock.x + 6}px`;
+  say.style.right = right ? `${dock.right - r.x + (hatButton.classList.contains('shown') ? 38 : 6)}px` : 'auto';
+  murmurs.hidden = !murmur || !say.hidden;
+  if (murmur && murmurs.dataset.lines !== murmur.join('\n')) {
+    murmurs.dataset.lines = murmur.join('\n');
+    murmurs.replaceChildren(...murmur.map((line) => el('p', '', line)));
+  }
+  stack.classList.toggle('tail', actor.position() > 0.96);
 }
-window.bridge.onPointer((pointer) => {
-  near = pointer.near;
+addEventListener('transitionend', follow);
+setInterval(follow, 100);
+
+let pointer = null;
+function pointerAt(next) {
+  pointer = next;
+  const box = actor.zone && actor.box();
+  actor.lookAt(box && Math.hypot(next.x - box.x - box.width / 2, next.y - box.y - box.height / 2) < 320 ? next : null);
+  if (next.near === near) return;
+  near = next.near;
   render();
-});
+}
+window.bridge.onPointer(pointerAt);
+// Wayland: the main process cannot follow the pointer, but the cut-out window gets ordinary mouse events.
+const inWindow = (e) => {
+  if (!view || view.options.canWander) return;
+  const r = actor.box();
+  const inside = (pad) => e.clientX > r.x - pad && e.clientX < r.right + 6 && e.clientY > r.y - 6;
+  pointerAt({ x: e.clientX, y: e.clientY, near: inside(36), over: inside(6) });
+};
+addEventListener('mousemove', inWindow);
+document.documentElement.addEventListener('mouseleave', () => { if (view && !view.options.canWander) pointerAt({ x: -999, y: -999, near: false, over: false }); });
 
 // Dropping a skill. The page itself must never open the file.
 let dragDepth = 0;
@@ -477,7 +665,7 @@ addEventListener('dragleave', () => {
 addEventListener('drop', (e) => {
   e.preventDefault();
   const [file] = e.dataTransfer?.files || [];
-  if (file) { window.bridge.drop(file); boing(); }
+  if (file) window.bridge.drop(file);
   endDrag();
 });
 
