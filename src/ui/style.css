@@ -151,7 +151,9 @@ ol { padding-left: 20px; margin: 6px 0; }
   position: absolute; z-index: 3; bottom: 34px; max-width: 260px; padding: 5px 10px; font-size: 14px; font-weight: 600;
   background: var(--card); border: 1px solid var(--line); border-radius: 8px; box-shadow: 0 3px 8px rgb(0 0 0 / .18); pointer-events: none;
 }
-.perched #float { left: 50%; }
+.perched #float { left: 50%; right: -6px; }
+.perched #stack::before { right: 22px; }
+.perched #stack::after { right: 26px; }
 .perched #say { bottom: 14px; }
 #murmurs {
   position: absolute; z-index: 1; left: 0; bottom: 6px; max-width: calc(50% - 20px); padding: 4px 10px; pointer-events: none;

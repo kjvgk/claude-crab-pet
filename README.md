@@ -17,6 +17,8 @@ click him.
   file, one mini crab per running subagent, and a squash only while a compaction really runs.
 - **A stage.** He walks to a spot for each mood, leaves footprints, wanders while idle and comes home to the right when he
   needs you. Turn **Wander along the screen** off to keep him in his corner.
+- **A seat in the Claude app.** While the Claude desktop app is in sight he sits on its prompt box, at half size, with
+  his one-liners beside him. Cover the app with another window and he goes back to his corner. Windows and macOS.
 - **Pet him.** His eyes follow your pointer. Press and hold and he squashes, purrs and throws hearts; wiggle the pointer
   over him and he giggles.
 - **He gets to know you.** The idle crab wears goggles after a session of tests, a hard hat after a lot of edits, and so on.
@@ -52,7 +54,8 @@ Get the file for your system from the [latest release](../../releases/latest).
 
 Then press **Connect** in the crab's first message. **Start at sign-in** is at the bottom of the panel.
 
-It has been tried on Linux under X11. The Windows and macOS builds have not been tried on real machines yet.
+Every build is tested on real Windows and macOS desktops next to a stand-in for the Claude app, and he has been driven
+end to end on Linux under X11. He has not been tried with the real desktop app yet: if he sits in the wrong place, open an issue.
 
 From source, with [Node.js](https://nodejs.org) 22: `npm install`, `npm start`, `npm test`, `npm run dist`.
 
@@ -107,6 +110,10 @@ Claude Code) and, if you add a key, your API costs. It contacts ntfy.sh only if 
 
 His memory is a few counts per project under a short hash, with no paths, names or prompts, in `memory.json` in his data
 folder. Start him with `CRAB_MEMORY=off` to keep none.
+
+To find the Claude app's prompt box, a small helper reads window positions and, on Windows, the rectangle of that one text
+field through the accessibility interface; it never reads text. On macOS the box's place is worked out from the window.
+Turn off **Sit on the prompt box** in the panel to stop it.
 
 ## Font
 

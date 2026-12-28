@@ -1,6 +1,7 @@
 ## New in 1.1.0
 
 - 31 moods with 122 animated takes, 21 calendar scenes, and a stage he walks along
+- Sits on the Claude desktop app's prompt box while the app is in sight (Windows and macOS)
 - One-liners, honest end-of-turn counts, petting with hearts, eyes that follow the pointer, project memory and levels
 - Follows cloud sessions, once you add a small setup script to your cloud environment
 - Follows local sessions even when hooks are switched off
