@@ -88,7 +88,7 @@ function click(x, y) {
   await claude.close();
   if (WINDOWS) {
     await sleep(6000);
-    const left = powershell("(Get-CimInstance Win32_Process -Filter \"Name='powershell.exe'\" | Where-Object CommandLine -like '*perch-windows*' | Measure-Object).Count").trim();
+    const left = powershell("(Get-CimInstance Win32_Process -Filter \"Name='powershell.exe'\" | Where-Object { $_.ProcessId -ne $PID -and $_.CommandLine -like '*perch-windows*' } | Measure-Object).Count").trim();
     assert.equal(left, '0', 'the helper outlived the widget');
   }
   console.log('all good');
