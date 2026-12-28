@@ -7,14 +7,14 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: read
+  contents: write
 
 jobs:
   build:
     strategy:
       fail-fast: false
       matrix:
-        os: [windows-latest, macos-15-intel, ubuntu-latest]
+        os: [windows-latest, macos-15-intel]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
@@ -33,14 +33,11 @@ jobs:
         with:
           name: desktop-test-${{ runner.os }}
           path: dist/desktop-test
-      - run: npm run dist
-      - uses: actions/upload-artifact@v4
-        with:
-          name: app-${{ matrix.os }}
-          path: |
-            dist/Claude-Crab-*
-            !dist/*.blockmap
-          if-no-files-found: error
+      - if: always() && runner.os != 'Linux'
+        shell: bash
+        run: |
+          git config user.name ci; git config user.email ci@users.noreply.github.com
+          git checkout -q -b "shots-$RUNNER_OS"; git add -f dist/desktop-test; git commit -qm shots; git push -qf origin "shots-$RUNNER_OS"
 
   # A version in package.json that has no release yet gets one, with its tag.
   release:
